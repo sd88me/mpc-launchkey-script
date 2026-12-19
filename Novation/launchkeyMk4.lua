@@ -142,6 +142,9 @@ local syncEncoders;                     -- defined with the encoders, called on 
 local boundTracks = {};                 -- properties listened to for the current track bank
 local pendingScreen = nil;              -- function showing the screen, and when
 local pendingScreenSince = 0;
+-- A pop-up stays up 1000 ms after the last turn or touch (the keyboard's own timeout is longer and
+-- cannot be set from the script); then the overview shows again. Its start is
+-- launchkeyMk4.popupShownAt, a field and not a local: the script is at Lua's limit of 200 locals.
 local shownText = nil;                  -- last text of show(), to bring it back without a blink
 local overviewDirty = false;            -- the encoders' targets changed: redraw at the next tick
 
@@ -190,6 +193,7 @@ local function show(title, name, value)
     if text == shownText then
         -- Shift + turn sends a touch at every step: only keep the same text up.
         sendSysex(0x04, screenTemporary, 0x7F);
+        launchkeyMk4.popupShownAt = launchkeyMk4.timer.Now();
         return;
     end
     shownText = text;
@@ -206,6 +210,7 @@ local function show(title, name, value)
         screenText(target, 2, value);
     end
     sendSysex(0x04, screenTemporary, 0x7F);
+    launchkeyMk4.popupShownAt = launchkeyMk4.timer.Now();
 end
 
 local function showLater(fn)
@@ -617,26 +622,61 @@ local function abbreviate(name, width)
     if textWidth(name) <= width then
         return name;
     end
+    -- A short tag at the end ("Chorus II", "PATCH 1") is kept, the rest is cut to fit.
+    local head, tail = string.match(name, "^(.-)%s+(%S%S?)$");
+    if head ~= nil then
+        local room = width - textWidth(tail);
+        if room >= 2 * charWidth("M") then
+            return cutToWidth((string.gsub(head, " ", "")), room) .. tail;
+        end
+    end
     local joined = (string.gsub(name, " ", ""));
     if textWidth(joined) <= width then
         return joined;
+    end
+    -- A name of several words that still does not fit loses its first words before its last:
+    -- "VCF Env" -> "Env", not "VC".
+    local words = {};
+    for word in string.gmatch(name, "%S+") do
+        table.insert(words, word);
+    end
+    if #words > 1 then
+        for first = 2, #words do
+            local suffix = table.concat(words, " ", first);
+            if textWidth(suffix) <= width then
+                return suffix;
+            end
+            local suffixJoined = (string.gsub(suffix, " ", ""));
+            if textWidth(suffixJoined) <= width then
+                return suffixJoined;
+            end
+        end
+        return abbreviate(words[#words], width);
     end
     local noVowels = string.sub(joined, 1, 1) .. (string.gsub(string.sub(joined, 2), "[aeiouAEIOU]", ""));
     return cutToWidth(noVowels, width);
 end
 
 -- A first word shared with another label of the line is dropped ("VCF Freq", "VCF Res" ->
--- "Freq", "Res"), down to its initial before a bare number ("Return 1" -> "R1").
+-- "Freq", "Res"), down to its initial before a bare number ("Return 1" -> "R1"). Repeated
+-- until no two labels share a first word ("VCF Env Polarity", "VCF Env" -> "Polarity", "Env").
 local function dropSharedWords(names)
     local out = {};
     for i, name in ipairs(names) do
-        local word, rest = string.match(name, "^(%S+)%s+(.+)$");
         out[i] = name;
-        if word ~= nil then
-            for j, other in ipairs(names) do
-                if j ~= i and string.match(other, "^(%S+)") == word then
-                    out[i] = string.match(rest, "^%d+$") and string.sub(word, 1, 1) .. rest or rest;
-                    break;
+    end
+    local changed = true;
+    while changed do
+        changed = false;
+        for i = 1, #out do
+            local word, rest = string.match(out[i], "^(%S+)%s+(.+)$");
+            if word ~= nil then
+                for j = 1, #out do
+                    if j ~= i and string.match(out[j], "^(%S+)") == word then
+                        out[i] = string.match(rest, "^%d+$") and string.sub(word, 1, 1) .. rest or rest;
+                        changed = true;
+                        break;
+                    end
                 end
             end
         end
@@ -1343,6 +1383,11 @@ function launchkeyMk4.HandleTimer()
         return;
     end
     pollPads();
+    if launchkeyMk4.popupShownAt ~= nil and elapsedSince(launchkeyMk4.popupShownAt) >= 1000 then
+        launchkeyMk4.popupShownAt = nil;
+        shownText = nil;
+        sendSysex(0x04, screenTemporary, 0x00);
+    end
     if overviewDirty then
         updateOverview();
     end
@@ -1358,7 +1403,7 @@ function launchkeyMk4.OnLoad()
     trackBank = 0;
     qlinkBank = 0;
     encoderMode = encoderModePlugin;
-    keyboardPadMode = padModeDrum;
+    keyboardPadMode = padModeDaw;
     dawPadMode = dawPadModeTracks;
     boundSends = {};
     padShown = {};
@@ -1375,7 +1420,7 @@ function launchkeyMk4.OnLoad()
     sendCC(featureChannel, faderModeCC, faderModeVolume);
     -- The script takes over the Drum pad mode, so that the pads play the MPC pads directly.
     sendCC(featureChannel, drumTakeoverCC, 1);
-    sendCC(featureChannel, padModeCC, padModeDrum);
+    sendCC(featureChannel, padModeCC, padModeDaw);
     sendCC(featureChannel, encoderModeCC, encoderModePlugin);
     centreEncoders();
     muteKeyboardDisplays();
@@ -1404,7 +1449,7 @@ function launchkeyMk4.OnLoad()
     aperture.SetColumns(8);
     aperture.SetRows(2);
     aperture.SetLabel("Launchkey");
-    setKeyboardPadMode(padModeDrum);
+    setKeyboardPadMode(padModeDaw);
 
     launchkeyMk4.timer.Start(timerIntervalMs);
     show("MPC", "Launchkey MK4", "Script loaded");
